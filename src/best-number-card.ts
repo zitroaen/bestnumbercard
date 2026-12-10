@@ -107,6 +107,69 @@ interface GraphModel {
   room: number;
 }
 
+interface Star {
+  x: number;
+  /** 0 … 1 of the card height */
+  y: number;
+  r: number;
+  o: number;
+  color: string;
+  tw: boolean;
+  /** current twinkle factor */
+  f: number;
+  /** opacity of the glow, 0 = none */
+  glow: number;
+  sparkle: boolean;
+}
+
+interface StarField {
+  width: number;
+  glowColor: RGBA;
+  stars: Star[];
+  twinkling: Star[];
+}
+
+const glowSprites = new Map<string, HTMLCanvasElement>();
+/** soft round glow, rendered once per colour and then only stamped */
+function glowSprite([r, g0, b, a0]: RGBA): HTMLCanvasElement {
+  const color = `${r},${g0},${b},${a0}`;
+  let c = glowSprites.get(color);
+  if (c) return c;
+  c = document.createElement("canvas");
+  c.width = c.height = 64;
+  const ctx = c.getContext("2d");
+  if (ctx) {
+    const g = ctx.createRadialGradient(32, 32, 0, 32, 32, 32);
+    const at = (a: number) => rgbaToCss([r, g0, b, a0 * a]);
+    g.addColorStop(0, at(0.8));
+    g.addColorStop(0.3, at(0.25));
+    g.addColorStop(1, at(0));
+    ctx.fillStyle = g;
+    ctx.fillRect(0, 0, 64, 64);
+  }
+  glowSprites.set(color, c);
+  return c;
+}
+
+function drawStar(ctx: CanvasRenderingContext2D, s: Star, h: number, f: number): void {
+  const y = s.y * h;
+  ctx.globalAlpha = Math.min(1, s.o * f);
+  ctx.fillStyle = s.color;
+  ctx.beginPath();
+  if (s.sparkle) {
+    // small four-pointed sparkle for the brightest stars
+    const L = s.r * 3.2;
+    ctx.moveTo(s.x - L, y);
+    ctx.quadraticCurveTo(s.x, y, s.x, y - L);
+    ctx.quadraticCurveTo(s.x, y, s.x + L, y);
+    ctx.quadraticCurveTo(s.x, y, s.x, y + L);
+    ctx.quadraticCurveTo(s.x, y, s.x - L, y);
+  } else {
+    ctx.arc(s.x, y, s.r, 0, Math.PI * 2);
+  }
+  ctx.fill();
+}
+
 let uid = 0;
 
 const isSet = (x: unknown) => x !== undefined && x !== null && x !== "";
@@ -202,8 +265,11 @@ export class BestNumberCard extends LitElement {
   private _hideTimer?: number;
   private _dnCache?: { key: string; tpl: TemplateResult };
   private _twinkleTimer?: number;
-  private _twinkleTpl?: TemplateResult;
-  private _twinkleStars: SVGElement[] = [];
+  /** star field as plain data – drawn into two canvases, not as hundreds of SVG elements */
+  private _sky?: StarField;
+  private _skyDrawn?: { sky: StarField; w: number; h: number; dpr: number };
+  private _skyRo?: ResizeObserver;
+  private _skyEl?: Element;
   private _io?: IntersectionObserver;
   private _onScreen = true;
   private _ev?: EventSource;
@@ -318,7 +384,7 @@ export class BestNumberCard extends LitElement {
 
   protected updated(changed: Map<string, unknown>): void {
     this._updateAlert();
-    this._syncTwinkle();
+    this._syncStars();
     if (changed.has("_config") || changed.has("_compact")) this._measureRoom();
     const el = this.renderRoot.querySelector(".graph");
     if (el !== this._graphEl) {
@@ -338,19 +404,29 @@ export class BestNumberCard extends LitElement {
   }
 
   /**
-   * Twinkling stars: instead of a CSS animation per star (which makes the browser redraw the
-   * card 60 times a second – heavy on wall tablets), a light timer changes the brightness of a
-   * few random stars twice a second. Only these tiny spots are redrawn, and nothing runs
-   * while the card is off screen or the tab is hidden.
+   * Stars are drawn into two canvases: a static one (glows, steady stars) and a small one with
+   * only the twinkling stars. Hundreds of SVG elements whose attributes change with every graph
+   * tick (and whose opacity changes twice a second) made weak WebViews (wall displays) repaint
+   * the whole layer constantly and eventually crash; a canvas keeps one element, fixed memory
+   * and no DOM churn. Only the small twinkle layer is redrawn, and nothing runs while the card
+   * is off screen or the tab is hidden.
    */
-  private _syncTwinkle(): void {
-    const tpl = this._dnCache?.tpl;
-    if (tpl === this._twinkleTpl) return;
-    this._twinkleTpl = tpl;
-    this._twinkleStars = [...this.renderRoot.querySelectorAll<SVGElement>(".daynight .star.tw")];
+  private _syncStars(): void {
+    const el = this.renderRoot.querySelector(".daynight");
+    if (el !== this._skyEl) {
+      this._skyRo?.disconnect();
+      this._skyEl = el ?? undefined;
+      if (el && typeof ResizeObserver === "function") {
+        this._skyRo ??= new ResizeObserver(() => this._drawStars());
+        this._skyRo.observe(el);
+      }
+    }
+    this._drawStars();
+    const sky = this._sky;
     const reduced = !!window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
-    if (!this._twinkleStars.length || reduced) {
-      this._stopTwinkle();
+    if (!sky?.twinkling.length || !el || reduced) {
+      clearInterval(this._twinkleTimer);
+      this._twinkleTimer = undefined;
       return;
     }
     if (!this._io && typeof IntersectionObserver === "function") {
@@ -359,21 +435,77 @@ export class BestNumberCard extends LitElement {
     }
     this._twinkleTimer ??= window.setInterval(() => {
       if (!this._onScreen || document.visibilityState === "hidden") return;
-      const stars = this._twinkleStars;
+      const stars = this._sky?.twinkling;
+      if (!stars?.length) return;
       // a few stars at a time, small steps in brightness: a calm, gentle twinkle
       const k = Math.max(1, Math.round(stars.length * 0.05));
-      for (let i = 0; i < k; i++) {
-        const el = stars[Math.floor(Math.random() * stars.length)];
-        el.style.opacity = (0.55 + Math.random() * 0.45).toFixed(2);
-      }
+      for (let i = 0; i < k; i++) stars[Math.floor(Math.random() * stars.length)].f = 0.55 + Math.random() * 0.45;
+      this._drawTwinkle();
     }, 500);
   }
 
   private _stopTwinkle(): void {
     clearInterval(this._twinkleTimer);
     this._twinkleTimer = undefined;
-    this._twinkleTpl = undefined;
-    this._twinkleStars = [];
+    this._skyRo?.disconnect();
+    this._skyRo = undefined;
+    this._skyEl = undefined;
+    this._skyDrawn = undefined;
+  }
+
+  /** (Re)draws the static star canvas – only when the stars or the size changed. */
+  private _drawStars(): void {
+    const sky = this._sky;
+    const host = this._skyEl as HTMLElement | undefined;
+    const base = host?.querySelector<HTMLCanvasElement>("canvas.stars");
+    if (!sky || !host || !base) {
+      this._skyDrawn = undefined;
+      return;
+    }
+    const w = sky.width;
+    const h = host.clientHeight;
+    if (!w || !h) return;
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const d = this._skyDrawn;
+    if (d && d.sky === sky && d.w === w && d.h === h && d.dpr === dpr) return;
+    this._skyDrawn = { sky, w, h, dpr };
+    const tw = host.querySelector<HTMLCanvasElement>("canvas.stars.tw");
+    for (const c of [base, tw]) {
+      if (!c) continue;
+      // only touch the size when it really changes (that reallocates the bitmap)
+      const cw = Math.round(w * dpr);
+      const ch = Math.round(h * dpr);
+      if (c.width !== cw) c.width = cw;
+      if (c.height !== ch) c.height = ch;
+    }
+    const ctx = base.getContext("2d");
+    if (!ctx) return;
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, w, h);
+    const sprite = glowSprite(sky.glowColor);
+    for (const s of sky.stars) {
+      if (s.glow <= 0) continue;
+      const gr = s.r * 4.5;
+      ctx.globalAlpha = s.glow;
+      ctx.drawImage(sprite, s.x - gr, s.y * h - gr, gr * 2, gr * 2);
+    }
+    for (const s of sky.stars) if (!s.tw) drawStar(ctx, s, h, 1);
+    ctx.globalAlpha = 1;
+    this._drawTwinkle();
+  }
+
+  /** Redraws only the twinkling stars (a handful of dots on their own small layer). */
+  private _drawTwinkle(): void {
+    const sky = this._sky;
+    const d = this._skyDrawn;
+    const c = this._skyEl?.querySelector<HTMLCanvasElement>("canvas.stars.tw");
+    if (!sky || !d || d.sky !== sky || !c) return;
+    const ctx = c.getContext("2d");
+    if (!ctx) return;
+    ctx.setTransform(d.dpr, 0, 0, d.dpr, 0, 0);
+    ctx.clearRect(0, 0, d.w, d.h);
+    for (const s of sky.twinkling) drawStar(ctx, s, d.h, s.f);
+    ctx.globalAlpha = 1;
   }
 
   /** Only needed with peak_overflow: the distance from the card's top edge to the graph. */
@@ -1473,8 +1605,13 @@ export class BestNumberCard extends LitElement {
     const cfg = this._config!;
     const dark = this._isDark();
     const stars = cfg.stars !== false;
+    // The sky only depends on the time window, not on new values: rebuild it when it has moved
+    // by at least a pixel (with 24 h on a narrow card that is every few minutes instead of every
+    // graph tick). Zooming and scrolling move it by many pixels and redraw it right away.
+    const span = m.end - m.start;
+    const pxMs = span / Math.max(1, m.plotW);
     const key = JSON.stringify([
-      m.key, dark, lat, lon, stars, cfg.night_color, cfg.night_opacity, cfg.dawn_color, cfg.dusk_color, cfg.day_color,
+      m.width, m.plotW, Math.round(span / 1000), Math.floor(m.start / pxMs), dark, lat, lon, stars, cfg.night_color, cfg.night_opacity, cfg.dawn_color, cfg.dusk_color, cfg.day_color,
       cfg.twilight_opacity, cfg.day_opacity, cfg.stars_brightness, cfg.stars_twinkle, cfg.stars_density, cfg.stars_color,
       cfg.stars_style, cfg.sky_top,
     ]);
@@ -1516,6 +1653,7 @@ export class BestNumberCard extends LitElement {
     const day = dayColor ? layer("d", smp.map((p) => [p.o, dayColor, p.d * dayOpacity])) : { def: nothing, rect: nothing };
     if (night.rect === nothing && twil.rect === nothing && day.rect === nothing) {
       this._dnCache = { key, tpl: html`` };
+      this._sky = undefined;
       return this._dnCache.tpl;
     }
     // sky_top (default): the night is strongest at the top and lighter towards the bottom,
@@ -1532,7 +1670,7 @@ export class BestNumberCard extends LitElement {
     // stars: stable field per card, masked by the night. Like a real sky: many tiny faint
     // stars and only a few bright ones, slightly tinted, fewer towards the horizon.
     let starField: TemplateResult | typeof nothing = nothing;
-    let starMask: TemplateResult | typeof nothing = nothing;
+    let sky: StarField | undefined;
     const brightness = pct(cfg.stars_brightness, 0.8);
     const twinkle = pct(cfg.stars_twinkle, 0.5);
     const density = pct(cfg.stars_density, 1);
@@ -1544,15 +1682,13 @@ export class BestNumberCard extends LitElement {
         : dark
           ? ["#ffffff", "#ffffff", "#ffffff", "#d6e4ff", "#fff0d4"]
           : ["#26367a", "#26367a", "#3b4f9e", "#45376f"];
-      const dots = [];
-      const glows = [];
+      const list: Star[] = [];
       // no SVG masks (expensive to redraw on weak devices): each star gets its brightness
       // directly from how much night there is at its position and how high it is
       const nightAt = (x: number) => smp[Math.min(cols, Math.max(0, Math.round((x / m.plotW) * cols)))].n;
       // the sky belongs to the time axis: every hour has its own fixed set of stars, so they move
       // with the graph (scrolling, passing time) and zooming in reveals more of them
       const TILE = 3_600_000;
-      const span = m.end - m.start;
       const perTile = Math.min(120, (TILE / span) * m.plotW * (top ? 0.24 : 0.28) * density);
       const salt = parseInt(hash(this._uid), 36);
       const tEnd = m.start + (span * m.width) / m.plotW; // also behind the end labels
@@ -1573,39 +1709,37 @@ export class BestNumberCard extends LitElement {
           if (night * fade < 0.02) continue;
           const r = (dark ? 0.35 : 0.5) + mag * 1.7;
           const o = Math.min(1, (0.3 + 0.7 * mag) * brightness * fade * night * (dark ? 1 : 0.9));
-          const color = tints[Math.floor(colorPick * tints.length)];
+          // canvas cannot resolve var(--x) – resolve once (cached)
+          const color = rgbaToCss(this._resolve(tints[Math.floor(colorPick * tints.length)]));
           const tw = twPick < twinkle * (0.3 + mag);
-          const cy = `${(yf * 100).toFixed(2)}%`;
           // the brighter stars get a soft glow (or a sparkle)
-          if (style !== "dot" && mag > 0.5) {
-            glows.push(svg`<circle cx=${x.toFixed(1)} cy=${cy} r=${(r * 4.5).toFixed(1)} fill=${`url(#${id}-glow)`} opacity=${(o * 0.7).toFixed(2)}></circle>`);
-          }
-          if (style === "sparkle" && mag > 0.62) {
-            // small four-pointed sparkle for the brightest stars
-            const L = r * 3.2;
-            const d = `M${-L},0Q0,0 0,${-L}Q0,0 ${L},0Q0,0 0,${L}Q0,0 ${-L},0Z`;
-            dots.push(svg`<svg x=${x.toFixed(1)} y=${cy} overflow="visible"><path class=${tw ? "star tw" : "star"} d=${d} fill=${color} fill-opacity=${o.toFixed(2)}></path></svg>`);
-            continue;
-          }
-          dots.push(
-            svg`<circle class=${tw ? "star tw" : "star"} cx=${x.toFixed(1)} cy=${cy} r=${r.toFixed(2)} fill=${color} fill-opacity=${o.toFixed(2)}></circle>`,
-          );
+          list.push({
+            x,
+            y: yf,
+            r,
+            o,
+            color,
+            tw,
+            f: 1,
+            glow: style !== "dot" && mag > 0.5 ? o * 0.7 : 0,
+            sparkle: style === "sparkle" && mag > 0.62,
+          });
         }
       }
-      starMask = svg`<radialGradient id=${`${id}-glow`}>
-          <stop offset="0" stop-color=${tints[0]} stop-opacity="0.8"></stop>
-          <stop offset="0.3" stop-color=${tints[0]} stop-opacity="0.25"></stop>
-          <stop offset="1" stop-color=${tints[0]} stop-opacity="0"></stop>
-        </radialGradient>`;
-      starField = svg`${glows}${dots}`;
+      if (list.length) {
+        sky = { width: m.width, glowColor: this._resolve(tints[0]), stars: list, twinkling: list.filter((st) => st.tw) };
+        starField = html`<canvas class="stars" style=${`width:${m.width}px`}></canvas>${sky.twinkling.length ? html`<canvas class="stars tw" style=${`width:${m.width}px`}></canvas>` : nothing}`;
+      }
     }
     const tpl = html`<div class="daynight" aria-hidden="true">
       <svg width=${m.width} height="100%">
-        <defs>${day.def} ${twil.def} ${night.def} ${vMask} ${starMask}</defs>
-        ${day.rect} ${twil.rect} ${nightRect} ${starField}
+        <defs>${day.def} ${twil.def} ${night.def} ${vMask}</defs>
+        ${day.rect} ${twil.rect} ${nightRect}
       </svg>
+      ${starField}
     </div>`;
     this._dnCache = { key, tpl };
+    this._sky = sky;
     return tpl;
   }
 
@@ -2323,10 +2457,14 @@ export class BestNumberCard extends LitElement {
       z-index: -1;
       pointer-events: none;
     }
-    .daynight svg {
+    .daynight svg,
+    .daynight canvas {
       position: absolute;
       left: 0;
       top: 0;
+    }
+    .daynight canvas {
+      height: 100%;
     }
     .sun-mark {
       position: absolute;
