@@ -118,6 +118,8 @@ export class BestNumberCardEditor extends LitElement {
       band: false,
       peak_overflow: false,
       peak_percentile: 95,
+      wall_display: false,
+      session_log: false,
       zoom: false,
       zoom_hours: 168,
       show_thresholds: false,
@@ -174,6 +176,8 @@ export class BestNumberCardEditor extends LitElement {
           { name: "unavailable_text", selector: { text: {} } },
         ]),
         ...(hasGraph ? [{ name: "show_extrema", selector: { boolean: {} } }] : []),
+        { name: "wall_display", selector: { boolean: {} } },
+        { name: "session_log", selector: { boolean: {} } },
       ],
       graph: [
         grid([

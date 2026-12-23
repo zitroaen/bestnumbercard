@@ -311,3 +311,55 @@ test("cache eviction never drops the store that was just created", () => {
   assert.equal(getStore("fresh"), s);
   clearCache();
 });
+
+test("zoom: raw history only for the normal window, statistics before", async () => {
+  const now = Date.now();
+  const start = Math.floor((now - 168 * H) / 300_000) * 300_000;
+  const rows = [];
+  for (let t = start; t < now - 600_000; t += 300_000) rows.push({ start: t, end: t + 300_000, mean: 10 });
+  const { hass, subs } = fakeHass({ "sensor.p": rows });
+  const ds = new DataSource(hass, { ...opts(["sensor.p"], () => {}, 168), rawHours: 24, detail: ["sensor.p"] });
+  await ds.start();
+  await flush();
+  const age = now - Date.parse(subs[0].msg.start_time);
+  assert.ok(age > 23.9 * H && age < 24.1 * H, "24 h instead of 7 days");
+  subs[0].cb({ states: { "sensor.p": [{ s: "1", lu: (now - 24 * H) / 1000 }, { s: "999", lu: (now - H) / 1000 }] } });
+  const s = ds.series("sensor.p")!;
+  assert.ok(now - s.t[0] > 167 * H, "the statistics cover the time before");
+  assert.deepEqual(s.v.slice(-2), [1, 999], "raw values at the end");
+  assert.ok(s.t.every((t, i) => i === 0 || t > s.t[i - 1]), "strictly increasing");
+  assert.equal(s.t.length, s.lo!.length);
+  ds.dispose();
+});
+
+test("zoom: entities without statistics load at most a day, and it stays that way", async () => {
+  const { hass, subs } = fakeHass();
+  const ds = new DataSource(hass, { ...opts(["sensor.a"], () => {}, 168), rawHours: 6 });
+  await ds.start();
+  const now = Date.now();
+  const age = now - Date.parse(subs[0].msg.start_time);
+  assert.ok(age > 23.9 * H && age < 24.1 * H);
+  const states = [40, 30, 20, 1].map((h) => ({ s: String(h), lu: (now - h * H) / 1000 }));
+  subs[0].cb({ states: { "sensor.a": states } });
+  ds.maintain();
+  assert.deepEqual(ds.series("sensor.a")!.v, [30, 20, 1], "one point before the window is kept");
+  ds.dispose();
+});
+
+test("very dense raw history is thinned out, peaks and gaps survive", async () => {
+  const { hass, subs } = fakeHass();
+  const ds = new DataSource(hass, opts(["sensor.a"]));
+  await ds.start();
+  const t0 = Date.now() / 1000 - 7000;
+  const states = Array.from({ length: 60_000 }, (_, i) => ({ s: String(i % 7), lu: t0 + i * 0.1 }));
+  states[30_001].s = "5000";
+  states[45_003].s = "-300";
+  states[50_005].s = "unavailable";
+  subs[0].cb({ states: { "sensor.a": states } });
+  const s = ds.series("sensor.a")!;
+  assert.ok(s.t.length < 20_000, `${s.t.length} points`);
+  assert.ok(s.v.includes(5000) && s.v.includes(-300) && s.v.some(Number.isNaN));
+  assert.equal(s.t[s.t.length - 1], states[59_999].lu * 1000);
+  assert.ok(s.t.every((t, i) => i === 0 || t > s.t[i - 1]));
+  ds.dispose();
+});

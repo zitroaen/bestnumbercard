@@ -161,6 +161,10 @@ export interface CardConfig {
   zoom?: boolean;
   /** With zoom: how far back you can scroll, in hours (default 168 = 7 days); that much history is loaded */
   zoom_hours?: number;
+  /** Light mode for wall displays: no stars, no zoom, no `raw_history` (whatever else is configured) */
+  wall_display?: boolean;
+  /** Show how long the page has been running on this device and how often it crashed */
+  session_log?: boolean;
   /** pin icons at the start of the events (default true); the bars always stay */
   event_pins?: boolean;
   /** Day/night shading behind the card (computed from the location in HA). */
