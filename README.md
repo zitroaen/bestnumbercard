@@ -162,8 +162,15 @@ entities:
 | `show_thresholds` | `false` | Dashed lines with labels at the jumps of the color scales |
 | `tooltip` | `true` | Tooltip on hover. On touch screens: swipe horizontally across the graph (with `zoom`: press and hold, then slide). |
 | `zoom` | `false` | Scroll back in time and zoom, see [Scroll & zoom](#scroll--zoom) |
-| `zoom_hours` | `168` | With `zoom`: how far back you can scroll (hours). That much history is loaded. |
+| `zoom_hours` | `168` | With `zoom`: how far back you can scroll (hours). That much history is loaded as statistics; raw values only for `hours_to_show`. Entities without statistics can be scrolled back 24 h (or `hours_to_show`, if longer). |
 | `legend_toggle` | `true` | Tap an entity name to hide or show its line |
+
+**Wall displays**: see [Performance](#performance)
+
+| Option | Default | Description |
+|---|---|---|
+| `wall_display` | `false` | Light mode for weak devices: no stars, no zoom, no `raw_history`, whatever else is configured |
+| `session_log` | `false` | Small line on the card: how long the page has been running on this device and how often it crashed or reloaded in the last 24 h |
 
 **Data loading**
 
@@ -313,7 +320,7 @@ Pressing and holding on the graph is for the tooltip, so a `hold_action` only re
 
 The visible range starts as `hours_to_show`. You can zoom in down to 10 minutes and out to `zoom_hours`. While you look at the past, the time labels stay visible, and the end labels are hidden because they show the current values. Vertical swipes still scroll the dashboard.
 
-To keep it light, the whole scrollable range (`zoom_hours`, default 7 days) is loaded once as **5-minute statistics**: about 2,000 rows per entity for 7 days. HA keeps these for 10 days by default; for longer ranges, hourly statistics are used. Entities with `raw_history` load the full raw history for the whole range, which is much heavier.
+To keep it light, the whole scrollable range (`zoom_hours`, default 7 days) is loaded once as **5-minute statistics**: about 2,000 rows per entity for 7 days. HA keeps these for 10 days by default; for longer ranges, hourly statistics are used. Entities with `raw_history` load raw values only for `hours_to_show`; the time before comes from the statistics.
 
 ### Alert
 
@@ -349,7 +356,9 @@ The card is built to put as little load as possible on Home Assistant and the br
 - **Shared per entity:** cards that show the same entity share one subscription, one statistics request and the in-memory cache. When switching views, only the gap since the card was last visible is loaded. The cache lives only in the open tab, so it never becomes stale.
 - **Reconnects** (e.g. a tablet waking up) request only the gap, not the whole range. This also applies to the event pins.
 - **Long-running dashboards and wall tablets:** old points are dropped regularly, so memory stays flat. Background tabs don't redraw. Nothing runs at 60 frames per second: twinkling stars are a light timer that changes a few stars twice a second (paused while the card is off screen), and the star field uses no SVG masks, and the alert glow pulses in a few steps per second.
-- **Rendering:** about one point per pixel, time-weighted, in O(n). Redraws are throttled to the time one pixel represents. Header values update immediately.
+- **Rendering:** about one point per pixel, time-weighted, in O(n). Redraws are throttled to the time one pixel represents, and the graph is only rebuilt when it changes. Values update at most once per second.
+- **Bounded raw history:** with `zoom`, raw values are only loaded for `hours_to_show`, statistics cover the time before. Series with more than 20,000 raw values are thinned out in memory; peaks and gaps are kept.
+- **`wall_display: true`** switches off everything that is expensive on weak devices.
 - **Free extras:** day & night, min/max band, min/avg/max and the alert need no additional request. Event pins share one lightweight subscription.
 - Hidden entities and compact mode (without background graph) load no history.
 - **Loading in stages:** a flat line with a running glow, then the statistics preview, then the details.
@@ -367,6 +376,8 @@ If a graph stays empty or shows "History could not be loaded":
 
    The card then logs each subscription and how many states HA sent back. Turn it off with `localStorage.removeItem("best-number-card-debug")`.
 3. Check that the entity is recorded, i.e. not excluded in `recorder:`.
+
+If a wall display keeps reloading, set `session_log: true` on one card. The line tells you what happened: *crash* = the page was killed while visible (crash, out of memory, power loss), *background* = the device ended it while it was not visible, *reload* = the page was left normally. The log is stored only on the device, for one dashboard tab at a time.
 
 Day & night needs latitude and longitude in your HA configuration (*Settings → System → General*).
 

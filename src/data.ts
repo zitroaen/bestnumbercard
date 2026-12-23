@@ -38,6 +38,13 @@ const debug = (...args: unknown[]) => DEBUG && console.info("[best-number-card]"
 /** How often old points are dropped from the stores (keeps memory flat on wall tablets). */
 const MAINTENANCE_MS = 10 * 60_000;
 
+/** More raw points than this are thinned out (a graph has far fewer pixels anyway) … */
+export const MAX_RAW_POINTS = 20_000;
+/** … to the first / last / lowest / highest value (and gaps) in this many time slices. */
+const THIN_SLICES = 2_500;
+/** Entities without statistics: with `zoom` at least this much raw history can be scrolled back. */
+const MIN_RAW_HOURS = 24;
+
 export function choosePeriod(hours: number, configured?: string): StatPeriod {
   if (configured === "5minute" || configured === "hour" || configured === "day") return configured;
   if (hours <= 72) return "5minute";
@@ -61,6 +68,8 @@ export class EntityStore {
   statsLoading?: Promise<void>;
   /** detail store: the full raw history replaces the statistics preview once it has arrived */
   preferRaw = false;
+  /** the raw history covers only the end of the window, statistics fill the time before */
+  partialRaw = false;
   /** last error of the history subscription (shown in the card instead of "no data") */
   error?: string;
   /** start of a subscription whose first answer has not arrived yet */
@@ -104,10 +113,49 @@ export class EntityStore {
     return true;
   }
 
+  /**
+   * Keeps memory bounded for sensors with very many values: every peak, the value at the slice
+   * borders and every gap survive, only the values in between are dropped.
+   */
+  thin(): void {
+    const { rawT: t, rawV: v } = this;
+    const n = t.length;
+    if (n <= MAX_RAW_POINTS) return;
+    const slice = (t[n - 1] - t[0]) / THIN_SLICES;
+    if (!(slice > 0)) return;
+    const outT: number[] = [];
+    const outV: number[] = [];
+    for (let i = 0; i < n; ) {
+      const k = Math.floor((t[i] - t[0]) / slice);
+      const first = i;
+      let lo = -1;
+      let hi = -1;
+      const keep = new Set<number>([first]);
+      for (; i < n && Math.floor((t[i] - t[0]) / slice) === k; i++) {
+        if (Number.isNaN(v[i])) {
+          keep.add(i);
+          if (i + 1 < n && Math.floor((t[i + 1] - t[0]) / slice) === k) keep.add(i + 1);
+          continue;
+        }
+        if (lo < 0 || v[i] < v[lo]) lo = i;
+        if (hi < 0 || v[i] > v[hi]) hi = i;
+      }
+      keep.add(i - 1);
+      if (lo >= 0) keep.add(lo).add(hi);
+      for (const j of [...keep].sort((a, b) => a - b)) {
+        outT.push(t[j]);
+        outV.push(v[j]);
+      }
+    }
+    this.rawT = outT;
+    this.rawV = outV;
+    this.version++;
+  }
+
   /** Drop everything older than `from`, but keep one point before it (carry-forward). */
-  prune(from: number): void {
-    const cut = (t: number[], v: number[]) => {
-      const i = lowerBound(t, from) - 1;
+  prune(from: number, rawFrom = from): void {
+    const cut = (t: number[], v: number[], limit = from) => {
+      const i = lowerBound(t, limit) - 1;
       if (i > 0) {
         t.splice(0, i);
         v.splice(0, i);
@@ -120,14 +168,15 @@ export class EntityStore {
       this.statHi.splice(0, i);
     }
     cut(this.statT, this.statV);
-    cut(this.rawT, this.rawV);
+    // without statistics nothing else limits the raw history to its shorter window
+    cut(this.rawT, this.rawV, this.statT.length ? from : rawFrom);
   }
 
   /** Combined series: statistics up to `rawFrom`, raw history afterwards. */
   series(): SeriesData {
     if (this.memo?.version === this.version) return this.memo.data;
     let data: SeriesData;
-    if (this.preferRaw) {
+    if (this.preferRaw && !(this.partialRaw && this.rawLoaded && this.rawT.length)) {
       // statistics are only a quick preview until the detailed history is there
       // … and stays if the raw history came back empty (never worse than without details)
       data = (this.rawLoaded && this.rawT.length) || !this.statT.length
@@ -226,6 +275,11 @@ export interface DataSourceOptions {
   /** series ids, see `seriesId()` */
   entities: string[];
   hoursToShow: number;
+  /**
+   * raw history is limited to this many hours (default: the whole window). With zoom the window
+   * is days long – raw values for all of it can take hundreds of MB on a wall display.
+   */
+  rawHours?: number;
   statisticsThreshold: number;
   statisticsPeriod?: string;
   /** series that always load the full raw history (statistics only as a quick preview) */
@@ -253,8 +307,9 @@ export class DataSource {
     for (const e of this.entities) {
       // attributes have no long-term statistics
       const mode = this.statsFor(e) ? this.period : this.previewFor(e) ? "detail" : "raw";
-      const store = getStore(`${e}|${opts.hoursToShow}|${mode}`);
+      const store = getStore(`${e}|${opts.hoursToShow}|${mode}|${this.rawHours(e)}`);
       store.preferRaw = mode === "detail";
+      store.partialRaw = mode === "detail" && this.rawHours(e) < opts.hoursToShow;
       this.stores.set(e, store);
     }
   }
@@ -269,6 +324,18 @@ export class DataSource {
   /** full raw history, with statistics as a quick preview while it loads */
   private previewFor(sid: string): boolean {
     return this.useStatistics && !attributeOf(sid) && this.detail.has(sid);
+  }
+
+  /** how many hours of raw history this series may load */
+  private rawHours(sid: string): number {
+    const { hoursToShow, rawHours } = this.opts;
+    if (rawHours === undefined || rawHours >= hoursToShow) return hoursToShow;
+    // without statistics there is nothing to show before the raw history: allow at least a day
+    return Math.min(hoursToShow, this.previewFor(sid) ? rawHours : Math.max(rawHours, MIN_RAW_HOURS));
+  }
+
+  private rawStart(sid: string): number {
+    return Date.now() - this.rawHours(sid) * 3_600_000;
   }
 
   get windowStart(): number {
@@ -301,9 +368,9 @@ export class DataSource {
 
   async start(): Promise<void> {
     const windowStart = this.windowStart;
-    for (const s of this.stores.values()) {
+    for (const [sid, s] of this.stores) {
       s.subscribers.add(this);
-      s.prune(windowStart);
+      s.prune(windowStart, this.rawStart(sid));
     }
     this.listenToConnection();
 
@@ -368,7 +435,8 @@ export class DataSource {
         // resume after the last known point (the stream also delivers the state at `from`)
         from = Number.isFinite(s.rawUntil) ? s.rawUntil : s.rawT[s.rawT.length - 1];
       } else {
-        from = Number.isFinite(s.statsEnd) && !s.preferRaw ? s.statsEnd : windowStart;
+        // HA delivers the first value exactly at the (rounded) start – it must not fall before rawFrom
+        from = floorMinute(Number.isFinite(s.statsEnd) && !s.preferRaw ? s.statsEnd : Math.max(windowStart, this.rawStart(e)));
         s.rawFrom = from;
       }
       // round down to the minute so that cards started at the same time share groups
@@ -475,7 +543,10 @@ export class DataSource {
         const v = attr ? toNumber(st.a![attr]) : toNumber(st.s);
         changed = store.appendRaw(t, v) || changed;
       }
-      if (changed) store.notifySubscribers();
+      if (changed) {
+        store.thin();
+        store.notifySubscribers();
+      }
     }
   }
 
@@ -573,7 +644,7 @@ export class DataSource {
     // only the owner compacts, so a shared store is not fetched twice
     const ids = this.entities.filter((e) => {
       const s = this.stores.get(e)!;
-      return s.owner === this && this.statsFor(e) && Number.isFinite(s.statsEnd);
+      return s.owner === this && (this.statsFor(e) || (s.partialRaw && s.rawLoaded)) && Number.isFinite(s.statsEnd);
     });
     if (!ids.length || document.visibilityState === "hidden") return;
     const from = Math.min(...ids.map((e) => this.stores.get(e)!.statsEnd));
@@ -587,13 +658,15 @@ export class DataSource {
     for (const e of ids) {
       const s = this.stores.get(e)!;
       this.applyStats(s, result[e]);
-      // keep raw data after the statistics; one point before as carry-forward
-      const cut = lowerBound(s.rawT, s.statsEnd) - 1;
+      // keep raw data after the statistics (or for its own, shorter window);
+      // one point before as carry-forward
+      const keepFrom = s.partialRaw ? Math.min(s.statsEnd, Math.max(s.rawFrom, this.rawStart(e))) : s.statsEnd;
+      const cut = lowerBound(s.rawT, keepFrom) - 1;
       if (cut > 0) {
         s.rawT.splice(0, cut);
         s.rawV.splice(0, cut);
       }
-      s.rawFrom = s.statsEnd;
+      s.rawFrom = keepFrom;
       s.prune(this.windowStart);
       s.version++;
       s.notifySubscribers();
@@ -603,7 +676,7 @@ export class DataSource {
   /** Drop points that scrolled out of the window – memory stays flat even after days. */
   maintain(): void {
     const from = this.windowStart;
-    for (const s of this.stores.values()) if (s.owner === this) s.prune(from);
+    for (const [sid, s] of this.stores) if (s.owner === this) s.prune(from, this.rawStart(sid));
   }
 
   notify(): void {

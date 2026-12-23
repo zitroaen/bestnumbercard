@@ -8,6 +8,7 @@ import { formatNumber, formatTime, localize } from "./localize";
 import { defaultColor, jumpValues } from "./presets";
 import { seededRandom, skyWeights, solarAltitude, sunEvents } from "./sun";
 import { EventSource, stateIntervals } from "./events";
+import { countEnds, sessionInfo } from "./session-log";
 import type { CardConfig, EntityConfig, EventConfig, HassEntity, HomeAssistant } from "./types";
 import "./editor";
 
@@ -86,6 +87,8 @@ interface EventMark {
 }
 
 const EVENT_COLORS = ["#f2a53a", "#5fb0ff", "#5fd17a", "#c084fc", "#f87171", "#2dd4bf"];
+/** new values are shown at most this often (sensors may send several per second) */
+const VALUE_INTERVAL_MS = 1_000;
 /** height of the event strip below the graph lines */
 const EVENT_STRIP = 24;
 
@@ -277,6 +280,13 @@ export class BestNumberCard extends LitElement {
   /** true while the card animates between compact and full mode */
   private _animating = false;
   private _storageKey = "";
+  /** oldest state object whose changes are not shown yet (values are throttled) */
+  private _heldHass?: HomeAssistant;
+  private _valueTimer?: number;
+  private _lastValues = 0;
+  /** the graph only changes with its model, not with every new value */
+  private _svgCache?: { key: unknown[]; tpl: TemplateResult };
+  private _sunCache?: { key: unknown[]; tpl: TemplateResult };
   private _colorCache = new Map<string, RGBA>();
   private _resolve = (c: string): RGBA => {
     let v = this._colorCache.get(c);
@@ -310,6 +320,12 @@ export class BestNumberCard extends LitElement {
     const prev = this._config;
     this._cfgVersion++;
     this._config = { ...config, entities };
+    if (config.wall_display) {
+      this._config.stars = false;
+      this._config.zoom = false;
+      for (const e of entities) e.raw_history = false;
+    }
+    if (config.session_log) sessionInfo();
     this._storageKey = `best-number-card:compact:${hash(JSON.stringify([config.name, entities.map((e) => e.entity)]))}`;
     if (!prev || prev.compact !== config.compact) {
       this._compact = !!config.compact;
@@ -335,6 +351,16 @@ export class BestNumberCard extends LitElement {
     super.connectedCallback();
     document.addEventListener("visibilitychange", this._onVisibility);
     this._syncDataSource();
+    if (this._heldHass) this._showHeldValues();
+  }
+
+  /** Render the values that arrived during the throttle interval. */
+  private _showHeldValues(): void {
+    this._valueTimer = undefined;
+    const old = this._heldHass;
+    this._heldHass = undefined;
+    this._lastValues = 0;
+    this.requestUpdate("hass", old);
   }
 
   disconnectedCallback(): void {
@@ -356,6 +382,8 @@ export class BestNumberCard extends LitElement {
     clearTimeout(this._holdTimer);
     clearTimeout(this._clickTimer);
     this._clickTimer = undefined;
+    clearTimeout(this._valueTimer);
+    this._valueTimer = undefined;
   }
 
   protected shouldUpdate(changed: PropertyValues): boolean {
@@ -365,7 +393,16 @@ export class BestNumberCard extends LitElement {
     if (!old || !this.hass) return true;
     if (old.themes !== this.hass.themes || old.locale !== this.hass.locale || old.language !== this.hass.language) return true;
     // only re-render when one of OUR entities changed
-    return this._config.entities.some((e) => old.states[e.entity] !== this.hass!.states[e.entity]);
+    if (!this._config.entities.some((e) => old.states[e.entity] !== this.hass!.states[e.entity])) return false;
+    // the first change shows right away, further ones at most once per interval
+    const wait = this._lastValues + VALUE_INTERVAL_MS - Date.now();
+    if (wait > 0 && wait <= VALUE_INTERVAL_MS) {
+      this._heldHass ??= old;
+      this._valueTimer ??= window.setTimeout(() => this._showHeldValues(), wait);
+      return false;
+    }
+    this._lastValues = Date.now();
+    return true;
   }
 
   protected willUpdate(changed: PropertyValues): void {
@@ -602,7 +639,7 @@ export class BestNumberCard extends LitElement {
       cfg.zoom && (!cfg.statistics_period || cfg.statistics_period === "auto") && this._loadHours <= 240
         ? "5minute"
         : cfg.statistics_period;
-    const key = ids.length ? JSON.stringify([ids, detail, this._loadHours, threshold, period ?? "auto"]) : "";
+    const key = ids.length ? JSON.stringify([ids, detail, this._loadHours, this._hours, threshold, period ?? "auto"]) : "";
     if (key === this._dsKey) {
       this._ds?.setHass(this.hass);
       return;
@@ -613,6 +650,7 @@ export class BestNumberCard extends LitElement {
     this._ds = new DataSource(this.hass, {
       entities: ids,
       hoursToShow: this._loadHours,
+      rawHours: this._hours,
       statisticsThreshold: threshold,
       statisticsPeriod: period,
       detail,
@@ -1391,9 +1429,33 @@ export class BestNumberCard extends LitElement {
           ? html`<div class="graph bg" aria-hidden="true">${model ? this._renderSvg(model, !this._ds?.loaded) : nothing}</div>`
           : nothing}
         ${this._compact ? this._renderCompact(visible) : this._renderHeader(visible, model)}
+        ${cfg.session_log ? this._renderSessionLog() : nothing}
         ${showGraph && visible.length ? this._renderGraph(model) : nothing}
       </ha-card>
     `;
+  }
+
+  private _renderSessionLog(): TemplateResult {
+    const { start, log } = sessionInfo();
+    const l = (k: string) => localize(this.hass, k);
+    const now = Date.now();
+    const dur = (ms: number) => {
+      const min = Math.max(0, Math.round(ms / 60_000));
+      return min < 60 ? `${min} min` : `${Math.floor(min / 60)} h ${min % 60} min`;
+    };
+    const n = countEnds(log, now - 86_400_000);
+    const kinds = (["crash", "background", "reload"] as const).filter((k) => n[k]);
+    const counts = kinds.length ? kinds.map((k) => `${n[k]}× ${l(`card.log_${k}`)}`).join(", ") : l("card.log_none");
+    const last = log[0];
+    return html`<div class="session-log">
+      <div>${l("card.log_running")} ${dur(now - start)} · 24 h: ${counts}</div>
+      ${last
+        ? html`<div>
+            ${l("card.log_last")}: ${l(`card.log_${last.end}`)} ${formatTime(this.hass, last.last, now - last.last > 86_400_000)}
+            ${l("card.log_after")} ${dur(last.last - last.start)}
+          </div>`
+        : nothing}
+    </div>`;
   }
 
   private _renderIcon(e: EntityConfig | undefined, icon?: string): TemplateResult {
@@ -1745,6 +1807,12 @@ export class BestNumberCard extends LitElement {
 
   /** Sunrise / sunset markers at the top of the graph */
   private _renderSunTimes(m: GraphModel): TemplateResult | typeof nothing {
+    const key = [m, this.hass?.locale, this.hass?.language, this.hass?.config];
+    if (!sameKey(this._sunCache?.key, key)) this._sunCache = { key, tpl: html`${this._sunTimes(m)}` };
+    return this._sunCache!.tpl;
+  }
+
+  private _sunTimes(m: GraphModel): TemplateResult | typeof nothing {
     const cfg = this._config!;
     if (!cfg.day_night || cfg.sun_times === false) return nothing;
     const lat = Number(this.hass?.config?.latitude);
@@ -1821,6 +1889,12 @@ export class BestNumberCard extends LitElement {
   }
 
   private _renderSvg(m: GraphModel, loading = false): TemplateResult {
+    const key = [m, loading, this._hoverX, this.hass?.locale, this.hass?.language];
+    if (!sameKey(this._svgCache?.key, key)) this._svgCache = { key, tpl: this._svg(m, loading) };
+    return this._svgCache!.tpl;
+  }
+
+  private _svg(m: GraphModel, loading: boolean): TemplateResult {
     const hover = this._hoverX;
     const shown = m.series.filter((s) => !s.off);
     // while nothing is there yet: a flat line per series, like the built-in sensor card
@@ -2485,6 +2559,20 @@ export class BestNumberCard extends LitElement {
     .sun-mark.set {
       color: #9aa6e6;
     }
+    .session-log {
+      position: relative;
+      z-index: 1;
+      flex: none;
+      padding: 0 16px 4px;
+      font-size: 10px;
+      line-height: 13px;
+      color: var(--secondary-text-color);
+    }
+    .session-log div {
+      overflow: hidden;
+      white-space: nowrap;
+      text-overflow: ellipsis;
+    }
     .graph.bg {
       position: absolute;
       inset: 0;
@@ -2579,6 +2667,8 @@ export class BestNumberCard extends LitElement {
     }
   `;
 }
+
+const sameKey = (a: unknown[] | undefined, b: unknown[]) => !!a && a.length === b.length && a.every((x, i) => x === b[i]);
 
 /** Real minimum / maximum of the buckets (incl. statistics min/max). */
 function bandRange(b: Buckets): [number, number] {
